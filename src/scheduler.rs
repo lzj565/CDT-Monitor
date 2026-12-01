@@ -31,6 +31,8 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
+use serde::{Deserialize, Serialize};
+
 use crate::aliyun::AliyunClient;
 use crate::crypto::{Crypto, random_hex};
 mod dns;
@@ -38,9 +40,9 @@ mod schedule;
 mod threshold;
 use crate::db::Db;
 use crate::models::{
-    AccountOverview, AccountRow, BarkConfig, DailyReportConfig, HistoryBucket, InstanceInfo,
-    NotifyChannel, OverLimitAction, QuotaPool, SnapshotRow, SnapshotUpdate, TelegramConfig,
-    build_overview, bytes_to_gb, daily_occurrence_within, human_amount, local_date,
+    AccountRow, BarkConfig, DailyReportConfig, HistoryBucket, InstanceInfo, NotifyChannel,
+    OverLimitAction, QuotaPool, SnapshotRow, SnapshotUpdate, TelegramConfig, build_overview,
+    bytes_to_gb, daily_occurrence_within, human_amount, local_date,
     local_day_start_ms, local_minutes_of_day, now_ms, parse_hhmm, setting_key, threshold_reached,
 };
 use crate::notify::{
@@ -161,10 +163,23 @@ impl CronReport {
 /// 调度器。持有一次执行期间需要的全部上下文。
 pub struct Scheduler {
     db: Db,
+    env: worker::Env,
     crypto: Crypto,
     now: i64,
     timezone: String,
     dns_alerts: RefCell<Vec<dns::PendingAlert>>,
+}
+
+const DAILY_REPORT_KV: &str = "DAILY_REPORT_KV";
+const LAST_REPORT_BALANCES: &str = "last-report-balances";
+
+#[derive(Deserialize, Serialize)]
+struct ReportBalance {
+    amount: f64,
+    currency: String,
+    updated_at: i64,
+    cloud_account_id: Option<String>,
+    site_type: String,
 }
 
 impl Scheduler {
@@ -178,6 +193,7 @@ impl Scheduler {
         let timezone = db.get_timezone().await?;
         Ok(Self {
             db,
+            env: env.clone(),
             crypto,
             now: now_ms(),
             timezone,
@@ -697,7 +713,7 @@ impl Scheduler {
             if current.time != config.time || current.timezone != config.timezone {
                 return Ok(());
             }
-            let message = self.build_daily_report(tz, at).await?;
+            let (message, balances) = self.build_daily_report(tz, at).await?;
             let outcome = self.notify(message).await;
             if !outcome.any_success() {
                 let reason = if outcome.results.is_empty() {
@@ -710,6 +726,9 @@ impl Scheduler {
                 )));
             }
             self.db.mark_daily_report_sent(&date, now_ms()).await?;
+            if let Err(err) = self.save_report_balances(&balances).await {
+                log_error!("日报余额基准保存失败：{}", err);
+            }
             self.db
                 .add_log(
                     None,
@@ -732,7 +751,7 @@ impl Scheduler {
     /// 手工触发一次日报（`POST /api/v1/reports/daily`）。
     pub async fn push_daily_report(&self) -> worker::Result<String> {
         let config: DailyReportConfig = self.db.get_json_setting(setting_key::DAILY_REPORT).await?;
-        let message = self
+        let (message, _) = self
             .build_daily_report(config.timezone_or(&self.timezone), self.now)
             .await?;
         let preview = message.plain_text();
@@ -751,8 +770,31 @@ impl Scheduler {
         Ok(format!("{detail}\n{preview}"))
     }
 
-    /// 组装日报消息。
-    async fn build_daily_report(&self, tz: &str, at: i64) -> worker::Result<Message> {
+    async fn read_report_balances(&self) -> worker::Result<HashMap<i64, ReportBalance>> {
+        let kv = self.env.kv(DAILY_REPORT_KV)?;
+        let Some(value) = kv.get(LAST_REPORT_BALANCES).text().await? else {
+            return Ok(HashMap::new());
+        };
+        serde_json::from_str(&value).map_err(|err| worker::Error::RustError(err.to_string()))
+    }
+
+    async fn save_report_balances(
+        &self,
+        balances: &HashMap<i64, ReportBalance>,
+    ) -> worker::Result<()> {
+        let kv = self.env.kv(DAILY_REPORT_KV)?;
+        let value = serde_json::to_string(balances)
+            .map_err(|err| worker::Error::RustError(err.to_string()))?;
+        kv.put(LAST_REPORT_BALANCES, value)?.execute().await?;
+        Ok(())
+    }
+
+    /// 组装日报消息及本次使用的余额。只有定时推送成功才覆盖 KV 基准。
+    async fn build_daily_report(
+        &self,
+        tz: &str,
+        at: i64,
+    ) -> worker::Result<(Message, HashMap<i64, ReportBalance>)> {
         let accounts = self.db.list_accounts(true).await?;
         let snapshots: HashMap<i64, SnapshotRow> = self
             .db
@@ -762,103 +804,128 @@ impl Scheduler {
             .map(|snapshot| (snapshot.account_id, snapshot))
             .collect();
 
-        let mut details = Vec::new();
         let month = crate::models::billing_month(at, &self.timezone);
-        let used_total_gb = crate::models::monthly_traffic_gb(&accounts, &snapshots, &month);
-        let mut missing_traffic = 0usize;
-        let mut collection_warnings = 0usize;
-        let mut triggered = 0usize;
-        let mut running = 0usize;
-        let mut stopped = 0usize;
+        let report_at = now_ms();
+        let today = local_day_start_ms(report_at, tz);
+        let previous_balances = self.read_report_balances().await.unwrap_or_else(|err| {
+            log_error!("日报余额基准读取失败：{}", err);
+            HashMap::new()
+        });
+        let mut balances = HashMap::new();
+        let mut blocks = Vec::new();
+        let mut level = NotifyLevel::Normal;
 
         for account in &accounts {
-            let snapshot = snapshots.get(&account.id);
-            let overview: AccountOverview = build_overview(account, snapshot, &month);
-            if !overview.traffic_current {
-                missing_traffic += 1;
-            }
-            if !overview.sync_errors.is_empty() {
-                collection_warnings += 1;
-            }
+            let overview = build_overview(account, snapshots.get(&account.id), &month);
             if overview.threshold_triggered {
-                triggered += 1;
-            }
-            for instance in &overview.instances {
-                if instance.is_running() {
-                    running += 1;
-                } else if instance.is_stopped() {
-                    stopped += 1;
-                }
+                level = NotifyLevel::Alert;
             }
 
-            let balance = match (
+            let instance_id = account.instance_id_opt().unwrap_or("未知");
+            let ip = overview
+                .instances
+                .iter()
+                .find(|instance| instance.instance_id == instance_id)
+                .and_then(|instance| {
+                    instance.public_ip.as_deref().or(instance.public_ipv6.as_deref())
+                })
+                .unwrap_or("未知");
+            let balance = overview.balance_amount.map_or_else(
+                || "未知".to_string(),
+                |amount| human_amount(amount, overview.balance_currency.as_deref()).replace(' ', ""),
+            );
+            let currency = overview.balance_currency.as_deref().unwrap_or("CNY");
+            let expense = match (
                 overview.balance_amount,
-                overview.balance_currency.as_deref(),
+                overview.balance_updated_at,
+                previous_balances.get(&account.id),
             ) {
-                (Some(amount), currency) => human_amount(amount, currency),
-                (None, _) => "未知".to_string(),
+                (Some(amount), Some(updated_at), Some(previous))
+                    if (today..=report_at).contains(&updated_at)
+                        && updated_at >= previous.updated_at
+                        && previous.currency == currency
+                        && previous.cloud_account_id == account.cloud_account_id
+                        && previous.site_type == account.site_type =>
+                {
+                    let difference = ((previous.amount - amount) * 100.0).round() / 100.0;
+                    let difference = if difference == 0.0 { 0.0 } else { difference };
+                    human_amount(difference, Some(currency)).replace(' ', "")
+                }
+                _ => "未知".to_string(),
             };
-            let traffic = if overview.traffic_current {
-                format!(
-                    "{:.2} / {} GB（{:.2}%）",
-                    overview.traffic_used_gb,
-                    trim_float(overview.quota_gb),
-                    overview.percentage
+            if let (Some(amount), Some(updated_at)) =
+                (overview.balance_amount, overview.balance_updated_at)
+                && amount.is_finite()
+            {
+                balances.insert(
+                    account.id,
+                    ReportBalance {
+                        amount,
+                        currency: currency.to_owned(),
+                        updated_at,
+                        cloud_account_id: account.cloud_account_id.clone(),
+                        site_type: account.site_type.clone(),
+                    },
+                );
+            }
+            let (traffic, remaining, rate) = if overview.traffic_current {
+                (
+                    format!("{:.2} GB", overview.traffic_used_gb),
+                    format!(
+                        "{:.2} GB",
+                        (overview.quota_gb - overview.traffic_used_gb).max(0.0)
+                    ),
+                    format!("{:.2}%", overview.percentage),
                 )
             } else {
-                "本月流量待采集（未计入合计）".to_string()
+                (
+                    "本月待采集".to_string(),
+                    "未知".to_string(),
+                    "未知".to_string(),
+                )
             };
-            details.push(format!(
-                "{}（{} · {}）：{}｜余额 {}｜实例 {} 台{}{}",
-                overview.name,
-                overview.region_name,
-                overview.quota_label,
-                traffic,
-                balance,
-                overview.instances.len(),
-                if overview.threshold_triggered {
-                    "｜⚠️ 已熔断"
-                } else {
-                    ""
-                },
-                if overview.sync_errors.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "｜采集异常，展示最近成功数据：{}",
-                        overview.sync_errors.join("；")
-                    )
-                }
-            ));
-        }
-
-        if details.is_empty() {
-            details.push("尚未添加任何阿里云账号".to_string());
-        }
-
-        let body = format!(
-            "{} 概览：{} 个账号，已采集的本月合计流量 {:.2} GB，{} 个账号本月流量待采集，{} 个账号最近采集异常，实例运行 {} / 停止 {}，已熔断 {} 个。",
-            local_date(at, tz),
-            accounts.len(),
-            used_total_gb,
-            missing_traffic,
-            collection_warnings,
-            running,
-            stopped,
-            triggered
-        );
-
-        Ok(Message::new(
-            "CDT-Monitor 每日日报",
-            body,
-            if triggered > 0 {
-                NotifyLevel::Alert
+            let status = if overview.threshold_triggered {
+                "🔴 已熔断"
+            } else if !overview.traffic_current {
+                "⚪ 待采集"
+            } else if !overview.sync_errors.is_empty() {
+                "🟡 采集异常"
+            } else if overview.traffic_used_gb >= overview.quota_gb {
+                "🟠 额度已用完"
             } else {
-                NotifyLevel::Normal
-            },
-        )
-        .with_details(details)
-        .with_group("CDT-DailyReport"))
+                "🟢 正常"
+            };
+
+            let mut block = format!(
+                "🖥 {}\n\
+                 ┃ 📦 实例：{instance_id}\n\
+                 ┃ 🌐 ＩＰ：{ip}\n\
+                 ┃ 📍 地域：{}\n\
+                 ┃ 💰 费用：{expense}\n\
+                 ┃ 💳 余额：{balance}\n\
+                 ┃ 📈 流量：{traffic}\n\
+                 ┃ 💾 剩余：{remaining}\n\
+                 ┃ 🔥 使用率：{rate}  {status}",
+                overview.name, overview.region_name,
+            );
+            if !overview.sync_errors.is_empty() {
+                block.push_str(&format!("\n┃ ⚠️ 采集异常：{}", overview.sync_errors.join("；")));
+            }
+            blocks.push(block);
+        }
+
+        if blocks.is_empty() {
+            blocks.push("尚未添加任何阿里云账号".to_string());
+        }
+        blocks.push(format!(
+            "⏰ 更新时间：{}",
+            crate::models::local_datetime(report_at, tz).format("%Y-%m-%d %H:%M")
+        ));
+
+        let message = Message::new("📊 CDT-Monitor 每日报告", blocks.join("\n\n"), level)
+            .with_title_line()
+            .with_group("CDT-DailyReport");
+        Ok((message, balances))
     }
 
     // -----------------------------------------------------------------------
@@ -1404,20 +1471,6 @@ fn should_release_threshold(
         && !threshold_reached(used_gb, account.traffic_threshold_gb)
 }
 
-/// 去掉浮点尾巴：`20.0 -> "20"`，`20.50 -> "20.5"`。
-pub fn trim_float(value: f64) -> String {
-    if !value.is_finite() {
-        return "0".to_string();
-    }
-    let rounded = (value * 100.0).round() / 100.0;
-    if (rounded - rounded.trunc()).abs() < f64::EPSILON {
-        format!("{}", rounded as i64)
-    } else {
-        let text = format!("{rounded:.2}");
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,15 +1602,6 @@ mod tests {
 
         // 时钟回拨：未来时间戳不得被误判为「刚关机」
         assert!(!in_grace(now + 60 * 60 * 1000));
-    }
-
-    #[test]
-    fn trim_float_formats() {
-        assert_eq!(trim_float(20.0), "20");
-        assert_eq!(trim_float(20.5), "20.5");
-        assert_eq!(trim_float(20.55), "20.55");
-        assert_eq!(trim_float(0.0), "0");
-        assert_eq!(trim_float(f64::NAN), "0");
     }
 
     #[test]

@@ -61,6 +61,10 @@ binding = "DB"
 database_name = "cdt-monitor"
 migrations_dir = "migrations"
 
+# Wrangler 首次部署时自动创建日报余额基准所用的 KV。
+[[kv_namespaces]]
+binding = "DAILY_REPORT_KV"
+
 # ---------------------------------------------------------------------------
 # 前端静态资源
 #

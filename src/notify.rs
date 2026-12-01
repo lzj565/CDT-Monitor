@@ -57,6 +57,7 @@ impl NotifyLevel {
 pub struct Message {
     /// 标题（Bark 的 title / Telegram 的首行）。
     pub title: String,
+    title_line: bool,
     /// 正文主体。
     pub body: String,
     /// 附加明细行（每条渲染成一行 bullet）。
@@ -70,6 +71,7 @@ impl Message {
     pub fn new(title: impl Into<String>, body: impl Into<String>, level: NotifyLevel) -> Self {
         Self {
             title: title.into(),
+            title_line: false,
             body: body.into(),
             details: Vec::new(),
             level,
@@ -99,6 +101,11 @@ impl Message {
         self
     }
 
+    pub fn with_title_line(mut self) -> Self {
+        self.title_line = true;
+        self
+    }
+
     pub fn with_group(mut self, group: impl Into<String>) -> Self {
         self.group = group.into();
         self
@@ -106,7 +113,11 @@ impl Message {
 
     /// 纯文本渲染（Telegram 用）。
     pub fn plain_text(&self) -> String {
-        let mut out = format!("【{}】\n{}", self.title, self.body);
+        let mut out = if self.title_line {
+            format!("{}\n\n{}", self.title, self.body)
+        } else {
+            format!("【{}】\n{}", self.title, self.body)
+        };
         for detail in &self.details {
             out.push_str("\n• ");
             out.push_str(detail);
@@ -127,8 +138,9 @@ impl Message {
     /// HTML 转义（Telegram `parse_mode=HTML`）。
     fn html_text(&self) -> String {
         let mut out = format!(
-            "<b>{}</b>\n{}",
+            "<b>{}</b>{}{}",
             escape_html(&self.title),
+            if self.title_line { "\n\n" } else { "\n" },
             escape_html(&self.body)
         );
         for detail in &self.details {
