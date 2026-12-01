@@ -40,7 +40,6 @@ const monitor = { name: 'monitor',
   compatibilityDate: '2026-10-01',
   compatibilityFlags: ['no_nodejs_global_timers'],
   d1Databases: ['DB'],
-  kvNamespaces: ['DAILY_REPORT_KV'],
   queueProducers: { TASKS: 'cdt-monitor-tasks' },
   queueConsumers: { 'cdt-monitor-tasks': { maxBatchSize: 1, maxBatchTimeout: 0, retryDelay: 1 } },
   bindings: { MASTER_KEY: 'ab'.repeat(32), ADMIN_USERNAME: 'review', ADMIN_PASSWORD: 'test-password-only' },
@@ -509,6 +508,7 @@ try {
   assert.deepEqual(metered.accounts.filter(a => meterIds.includes(a.id)).map(a => a.traffic_used_gb), [25, 12, 3, 7, 90])
   const meteredReport = (await runJob('reports/daily')).result_msg
   assert.match(meteredReport, /📊 CDT-Monitor 每日报告/)
+  assert.doesNotMatch(meteredReport, /费用：/)
   const meterBlocks = meteredReport.split('\n\n').filter(block => block.startsWith('🖥 Meter fixture\n'))
   assert.deepEqual(meterBlocks.map(block => block.match(/^┃ 📈 流量：(.+)$/m)?.[1]), [
     '25.00 GB', '12.00 GB', '3.00 GB', '7.00 GB', '本月待采集',

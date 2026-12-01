@@ -31,8 +31,6 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
-use serde::{Deserialize, Serialize};
-
 use crate::aliyun::AliyunClient;
 use crate::crypto::{Crypto, random_hex};
 mod dns;
@@ -163,23 +161,10 @@ impl CronReport {
 /// 调度器。持有一次执行期间需要的全部上下文。
 pub struct Scheduler {
     db: Db,
-    env: worker::Env,
     crypto: Crypto,
     now: i64,
     timezone: String,
     dns_alerts: RefCell<Vec<dns::PendingAlert>>,
-}
-
-const DAILY_REPORT_KV: &str = "DAILY_REPORT_KV";
-const LAST_REPORT_BALANCES: &str = "last-report-balances";
-
-#[derive(Deserialize, Serialize)]
-struct ReportBalance {
-    amount: f64,
-    currency: String,
-    updated_at: i64,
-    cloud_account_id: Option<String>,
-    site_type: String,
 }
 
 impl Scheduler {
@@ -193,7 +178,6 @@ impl Scheduler {
         let timezone = db.get_timezone().await?;
         Ok(Self {
             db,
-            env: env.clone(),
             crypto,
             now: now_ms(),
             timezone,
@@ -713,7 +697,7 @@ impl Scheduler {
             if current.time != config.time || current.timezone != config.timezone {
                 return Ok(());
             }
-            let (message, balances) = self.build_daily_report(tz, at).await?;
+            let message = self.build_daily_report(tz, at).await?;
             let outcome = self.notify(message).await;
             if !outcome.any_success() {
                 let reason = if outcome.results.is_empty() {
@@ -726,9 +710,6 @@ impl Scheduler {
                 )));
             }
             self.db.mark_daily_report_sent(&date, now_ms()).await?;
-            if let Err(err) = self.save_report_balances(&balances).await {
-                log_error!("日报余额基准保存失败：{}", err);
-            }
             self.db
                 .add_log(
                     None,
@@ -751,7 +732,7 @@ impl Scheduler {
     /// 手工触发一次日报（`POST /api/v1/reports/daily`）。
     pub async fn push_daily_report(&self) -> worker::Result<String> {
         let config: DailyReportConfig = self.db.get_json_setting(setting_key::DAILY_REPORT).await?;
-        let (message, _) = self
+        let message = self
             .build_daily_report(config.timezone_or(&self.timezone), self.now)
             .await?;
         let preview = message.plain_text();
@@ -770,31 +751,8 @@ impl Scheduler {
         Ok(format!("{detail}\n{preview}"))
     }
 
-    async fn read_report_balances(&self) -> worker::Result<HashMap<i64, ReportBalance>> {
-        let kv = self.env.kv(DAILY_REPORT_KV)?;
-        let Some(value) = kv.get(LAST_REPORT_BALANCES).text().await? else {
-            return Ok(HashMap::new());
-        };
-        serde_json::from_str(&value).map_err(|err| worker::Error::RustError(err.to_string()))
-    }
-
-    async fn save_report_balances(
-        &self,
-        balances: &HashMap<i64, ReportBalance>,
-    ) -> worker::Result<()> {
-        let kv = self.env.kv(DAILY_REPORT_KV)?;
-        let value = serde_json::to_string(balances)
-            .map_err(|err| worker::Error::RustError(err.to_string()))?;
-        kv.put(LAST_REPORT_BALANCES, value)?.execute().await?;
-        Ok(())
-    }
-
-    /// 组装日报消息及本次使用的余额。只有定时推送成功才覆盖 KV 基准。
-    async fn build_daily_report(
-        &self,
-        tz: &str,
-        at: i64,
-    ) -> worker::Result<(Message, HashMap<i64, ReportBalance>)> {
+    /// 组装日报消息。
+    async fn build_daily_report(&self, tz: &str, at: i64) -> worker::Result<Message> {
         let accounts = self.db.list_accounts(true).await?;
         let snapshots: HashMap<i64, SnapshotRow> = self
             .db
@@ -806,12 +764,6 @@ impl Scheduler {
 
         let month = crate::models::billing_month(at, &self.timezone);
         let report_at = now_ms();
-        let today = local_day_start_ms(report_at, tz);
-        let previous_balances = self.read_report_balances().await.unwrap_or_else(|err| {
-            log_error!("日报余额基准读取失败：{}", err);
-            HashMap::new()
-        });
-        let mut balances = HashMap::new();
         let mut blocks = Vec::new();
         let mut level = NotifyLevel::Normal;
 
@@ -834,40 +786,6 @@ impl Scheduler {
                 || "未知".to_string(),
                 |amount| human_amount(amount, overview.balance_currency.as_deref()).replace(' ', ""),
             );
-            let currency = overview.balance_currency.as_deref().unwrap_or("CNY");
-            let expense = match (
-                overview.balance_amount,
-                overview.balance_updated_at,
-                previous_balances.get(&account.id),
-            ) {
-                (Some(amount), Some(updated_at), Some(previous))
-                    if (today..=report_at).contains(&updated_at)
-                        && updated_at >= previous.updated_at
-                        && previous.currency == currency
-                        && previous.cloud_account_id == account.cloud_account_id
-                        && previous.site_type == account.site_type =>
-                {
-                    let difference = ((previous.amount - amount) * 100.0).round() / 100.0;
-                    let difference = if difference == 0.0 { 0.0 } else { difference };
-                    human_amount(difference, Some(currency)).replace(' ', "")
-                }
-                _ => "未知".to_string(),
-            };
-            if let (Some(amount), Some(updated_at)) =
-                (overview.balance_amount, overview.balance_updated_at)
-                && amount.is_finite()
-            {
-                balances.insert(
-                    account.id,
-                    ReportBalance {
-                        amount,
-                        currency: currency.to_owned(),
-                        updated_at,
-                        cloud_account_id: account.cloud_account_id.clone(),
-                        site_type: account.site_type.clone(),
-                    },
-                );
-            }
             let (traffic, remaining, rate) = if overview.traffic_current {
                 (
                     format!("{:.2} GB", overview.traffic_used_gb),
@@ -901,7 +819,6 @@ impl Scheduler {
                  ┃ 📦 实例：{instance_id}\n\
                  ┃ 🌐 ＩＰ：{ip}\n\
                  ┃ 📍 地域：{}\n\
-                 ┃ 💰 费用：{expense}\n\
                  ┃ 💳 余额：{balance}\n\
                  ┃ 📈 流量：{traffic}\n\
                  ┃ 💾 剩余：{remaining}\n\
@@ -922,10 +839,9 @@ impl Scheduler {
             crate::models::local_datetime(report_at, tz).format("%Y-%m-%d %H:%M")
         ));
 
-        let message = Message::new("📊 CDT-Monitor 每日报告", blocks.join("\n\n"), level)
+        Ok(Message::new("📊 CDT-Monitor 每日报告", blocks.join("\n\n"), level)
             .with_title_line()
-            .with_group("CDT-DailyReport");
-        Ok((message, balances))
+            .with_group("CDT-DailyReport"))
     }
 
     // -----------------------------------------------------------------------
