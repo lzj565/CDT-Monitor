@@ -507,9 +507,16 @@ try {
   const metered = await api('overview')
   assert.equal(metered.total_traffic_gb, 22)
   assert.deepEqual(metered.accounts.filter(a => meterIds.includes(a.id)).map(a => a.traffic_used_gb), [25, 12, 3, 7, 90])
-  assert.match((await runJob('reports/daily')).result_msg, /本月合计流量 22\.00 GB/)
+  const meteredReport = (await runJob('reports/daily')).result_msg
+  assert.match(meteredReport, /📊 CDT-Monitor 每日报告/)
+  const meterBlocks = meteredReport.split('\n\n').filter(block => block.startsWith('🖥 Meter fixture\n'))
+  assert.deepEqual(meterBlocks.map(block => block.match(/^┃ 📈 流量：(.+)$/m)?.[1]), [
+    '25.00 GB', '12.00 GB', '3.00 GB', '7.00 GB', '本月待采集',
+  ])
+  assert.match(meterBlocks[2], /┃ 💾 剩余：17\.00 GB\n┃ 🔥 使用率：15\.00%  🟢 正常/)
+  assert.match(meterBlocks[4], /┃ 💾 剩余：未知\n┃ 🔥 使用率：未知  ⚪ 待采集/)
   await db.batch(meterIds.map(key => db.prepare('DELETE FROM accounts WHERE id = ?').bind(key)))
-  console.log('✓ 概览和日报按主账号、当月和额度池取最新成功用量，保留各实例卡片')
+  console.log('✓ 概览按主账号和额度池汇总，日报展示各账号的当月流量')
   await api('settings/telegram', 'PUT', { enabled: false })
   console.log('✓ 手动日报无通知渠道或发送失败时任务失败，成功送达后才提示成功')
   const beforePreviewSettings = (await db.prepare('SELECT * FROM settings ORDER BY key').all()).results
@@ -547,10 +554,8 @@ try {
   await api('settings/bark', 'PUT', { ...barkDraft, enabled: false, device_key: '' })
   await api('settings/telegram', 'PUT', { enabled: false })
   console.log('✓ 通知测试使用未保存表单、空密钥复用已存配置，草稿不落库，日报部分送达保留失败详情')
-  assert.match(staleReport.result_msg, /本月合计流量 0\.00 GB/)
-  assert.match(staleReport.result_msg, /1 个账号本月流量待采集/)
-  assert.match(staleReport.result_msg, /本月流量待采集（未计入合计）/)
-  assert.match(staleReport.result_msg, /采集异常/)
+  assert.match(staleReport.result_msg, /^┃ 📈 流量：本月待采集$/m)
+  assert.match(staleReport.result_msg, /^┃ ⚠️ 采集异常：/m)
   assert.doesNotMatch(staleReport.result_msg, /190\.00/)
   console.log('✓ 日报排除旧账期流量，并说明未采集账号与异常')
   state.trafficFailed = false
@@ -1675,8 +1680,8 @@ try {
   await maintenance(false, midnight.worker)
   assert.equal(state.notifications, reminders + 1)
   const reportText = new URLSearchParams(state.lastTelegram.body).get('text')
-  assert.ok(reportText.includes(previousDay))
-  assert.match(reportText, /本月合计流量 12\.00 GB/)
+  assert.ok(reportText.endsWith(`⏰ 更新时间：${nextDay} 00:00`))
+  assert.match(reportText, /^┃ 📈 流量：12\.00 GB$/m)
   const sentDate = database => database.prepare("SELECT json_extract(value, '$.last_sent_date') AS day FROM settings WHERE key = 'daily_report'").first('day')
   assert.equal(await sentDate(midnight.db), previousDay)
   state.status = 'Stopped'
@@ -1702,7 +1707,7 @@ try {
   await maintenance(false, evening.worker)
   assert.equal(state.notifications, reminders + 2)
   assert.equal(await sentDate(evening.db), nextDay)
-  console.log('✓ 跨年补跑 23:59 开机、关机与日报，按计划日去重和汇总，次日晚照常执行')
+  console.log('✓ 跨年补跑 23:59 开机、关机与日报，按计划日去重并显示对应账期流量')
 } finally {
   await mf.dispose()
   await rm(testDirectory, { recursive: true, force: true })
