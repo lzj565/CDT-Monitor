@@ -507,14 +507,32 @@ try {
   assert.equal(metered.total_traffic_gb, 22)
   assert.deepEqual(metered.accounts.filter(a => meterIds.includes(a.id)).map(a => a.traffic_used_gb), [25, 12, 3, 7, 90])
   const meteredReport = (await runJob('reports/daily')).result_msg
-  assert.match(meteredReport, /📊 CDT-Monitor 每日报告/)
+  const reportTitle = '📊 CDT-Monitor 每日报告'
+  const previewStart = meteredReport.indexOf(reportTitle)
+  assert.ok(previewStart >= 0)
+  const [previewTitle, ...previewBlocks] = meteredReport.slice(previewStart).split('\n\n')
+  assert.equal(previewTitle, reportTitle)
   assert.doesNotMatch(meteredReport, /费用：/)
-  const meterBlocks = meteredReport.split('\n\n').filter(block => block.startsWith('🖥 Meter fixture\n'))
+  const meterBlocks = previewBlocks.filter(block => block.startsWith('🖥 Meter fixture\n'))
   assert.deepEqual(meterBlocks.map(block => block.match(/^┃ 📈 流量：(.+)$/m)?.[1]), [
     '25.00 GB', '12.00 GB', '3.00 GB', '7.00 GB', '本月待采集',
   ])
-  assert.match(meterBlocks[2], /┃ 💾 剩余：17\.00 GB\n┃ 🔥 使用率：15\.00%  🟢 正常/)
+  const hangzhouBlock = [
+    '🖥 Meter fixture',
+    '┃ 📦 实例：i-meter',
+    '┃ 🌐 ＩＰ：未知',
+    '┃ 📍 地域：华东 1（杭州）',
+    '┃ 💳 余额：未知',
+    '┃ 📈 流量：3.00 GB',
+    '┃ 💾 剩余：17.00 GB',
+    '┃ 🔥 使用率：15.00%  🟢 正常',
+  ].join('\n')
+  assert.equal(meterBlocks[2], hangzhouBlock)
   assert.match(meterBlocks[4], /┃ 💾 剩余：未知\n┃ 🔥 使用率：未知  ⚪ 待采集/)
+  const telegramReport = new URLSearchParams(state.lastTelegram.body).get('text')
+  assert.ok(telegramReport.startsWith(`<b>${reportTitle}</b>\n\n`))
+  assert.ok(telegramReport.split('\n\n').includes(hangzhouBlock))
+  assert.doesNotMatch(telegramReport, /费用：/)
   await db.batch(meterIds.map(key => db.prepare('DELETE FROM accounts WHERE id = ?').bind(key)))
   console.log('✓ 概览按主账号和额度池汇总，日报展示各账号的当月流量')
   await api('settings/telegram', 'PUT', { enabled: false })
